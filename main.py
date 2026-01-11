@@ -78,6 +78,15 @@ class AccountManager:
     def get_all_accounts(self):
         """获取所有账号"""
         return self.accounts
+    
+    def delete_account(self, index):
+        """删除指定索引的账号"""
+        if 0 <= index < len(self.accounts):
+            self.accounts.pop(index)
+            with open(self.accounts_file, 'w', encoding='utf-8') as f:
+                json.dump(self.accounts, f, ensure_ascii=False, indent=2)
+            return True
+        return False
 
 class EmailReceiver:
     def __init__(self, imap_server, email_address, password, port=993):
@@ -87,39 +96,69 @@ class EmailReceiver:
         self.port = port
     
     def get_verification_code(self, target_email, timeout=120):
-        """获取验证码"""
+        """获取验证码 - 只获取开始监听后收到的新邮件"""
+        from email.utils import parsedate_to_datetime
+        
         try:
             # 连接到IMAP服务器
             mail = imaplib.IMAP4_SSL(self.imap_server, self.port)
             mail.login(self.email_address, self.password)
             mail.select('INBOX')
             
+            # 记录开始监听的时间
+            listen_start_time = datetime.now()
             start_time = time.time()
+            
+            # 记录已处理过的邮件ID，避免重复处理
+            processed_ids = set()
             
             # 轮询检查新邮件
             while time.time() - start_time < timeout:
-                # 搜索最近的邮件
-                status, messages = mail.search(None, 'TO', target_email)
+                # 关闭并重新选择邮箱以刷新状态
+                mail.close()
+                mail.select('INBOX')
+                
+                # 搜索发给目标邮箱的邮件
+                status, messages = mail.search(None, 'TO', f'"{target_email}"')
                 
                 if status == 'OK' and messages[0]:
                     email_ids = messages[0].split()
-                    # 获取最新的邮件
-                    if email_ids:
-                        latest_email_id = email_ids[-1]
-                        status, msg_data = mail.fetch(latest_email_id, '(RFC822)')
+                    
+                    # 从最新的邮件开始检查
+                    for email_id in reversed(email_ids):
+                        if email_id in processed_ids:
+                            continue
+                        
+                        processed_ids.add(email_id)
+                        status, msg_data = mail.fetch(email_id, '(RFC822)')
                         
                         if status == 'OK':
                             email_body = msg_data[0][1]
                             email_message = email.message_from_bytes(email_body)
                             
-                            # 提取邮件内容
+                            # 检查邮件日期
+                            date_str = email_message.get('Date')
+                            if date_str:
+                                try:
+                                    email_date = parsedate_to_datetime(date_str)
+                                    # 转换为本地时间比较（允许30秒误差）
+                                    email_local = email_date.replace(tzinfo=None) if email_date.tzinfo else email_date
+                                    time_diff = (listen_start_time - email_local).total_seconds()
+                                    
+                                    # 只处理监听开始前30秒内或之后的邮件
+                                    if time_diff > 30:
+                                        continue
+                                except:
+                                    pass
+                            
+                            # 提取验证码
                             code = self._extract_code_from_email(email_message)
                             if code:
                                 mail.close()
                                 mail.logout()
                                 return code
                 
-                time.sleep(3)  # 每3秒检查一次
+                time.sleep(2)  # 每2秒检查一次
             
             mail.close()
             mail.logout()
@@ -282,13 +321,13 @@ class AccountManagerApp(ctk.CTk):
         self.show_page(0)
     
     def create_page1(self):
-        """创建第1页：生成账号和密码"""
+        """创建第1页：生成邮箱"""
         page = ctk.CTkFrame(self.reg_container, fg_color="transparent")
         
         # 标题
         title = ctk.CTkLabel(
             page,
-            text="步骤 1: 生成账号和密码",
+            text="步骤 1: 生成邮箱",
             font=ctk.CTkFont(size=26, weight="bold")
         )
         title.pack(pady=(40, 30))
@@ -306,7 +345,7 @@ class AccountManagerApp(ctk.CTk):
         email_label.pack(pady=(0, 5))
         
         email_container = ctk.CTkFrame(center_frame, fg_color="transparent")
-        email_container.pack(pady=(0, 25))
+        email_container.pack(pady=(0, 30))
         
         self.email_entry = ctk.CTkEntry(
             email_container,
@@ -325,31 +364,6 @@ class AccountManagerApp(ctk.CTk):
             command=lambda: self.copy_to_clipboard(self.email_entry.get())
         )
         copy_email_btn.pack(side="left")
-        
-        # 密码
-        password_label = ctk.CTkLabel(center_frame, text="密码", font=ctk.CTkFont(size=14, weight="bold"))
-        password_label.pack(pady=(0, 5))
-        
-        password_container = ctk.CTkFrame(center_frame, fg_color="transparent")
-        password_container.pack(pady=(0, 30))
-        
-        self.password_entry = ctk.CTkEntry(
-            password_container,
-            width=400,
-            height=40,
-            font=ctk.CTkFont(size=14),
-            border_width=2
-        )
-        self.password_entry.pack(side="left", padx=(0, 10))
-        
-        copy_password_btn = ctk.CTkButton(
-            password_container,
-            text="复制",
-            width=80,
-            height=40,
-            command=lambda: self.copy_to_clipboard(self.password_entry.get())
-        )
-        copy_password_btn.pack(side="left")
         
         # 按钮区域
         btn_frame = ctk.CTkFrame(center_frame, fg_color="transparent")
@@ -373,7 +387,7 @@ class AccountManagerApp(ctk.CTk):
             width=130,
             height=45,
             font=ctk.CTkFont(size=15),
-            command=self.generate_account_password,
+            command=self.generate_email,
             fg_color="gray40",
             hover_color="gray50"
         )
@@ -390,7 +404,7 @@ class AccountManagerApp(ctk.CTk):
         next_btn.pack(side="left", padx=5)
         
         # 自动生成
-        self.after(100, self.generate_account_password)
+        self.after(100, self.generate_email)
         
         return page
     
@@ -499,13 +513,13 @@ class AccountManagerApp(ctk.CTk):
         return page
     
     def create_page3(self):
-        """创建第3页：用户名"""
+        """创建第3页：生成密码和用户名"""
         page = ctk.CTkFrame(self.reg_container, fg_color="transparent")
         
         # 标题
         title = ctk.CTkLabel(
             page,
-            text="步骤 3: 设置用户名",
+            text="步骤 3: 设置密码和用户名",
             font=ctk.CTkFont(size=26, weight="bold")
         )
         title.pack(pady=(40, 30))
@@ -518,12 +532,37 @@ class AccountManagerApp(ctk.CTk):
         center_frame = ctk.CTkFrame(content_frame, fg_color="transparent")
         center_frame.place(relx=0.5, rely=0.5, anchor="center")
         
+        # 密码
+        password_label = ctk.CTkLabel(center_frame, text="密码", font=ctk.CTkFont(size=14, weight="bold"))
+        password_label.pack(pady=(0, 5))
+        
+        password_container = ctk.CTkFrame(center_frame, fg_color="transparent")
+        password_container.pack(pady=(0, 25))
+        
+        self.password_entry = ctk.CTkEntry(
+            password_container,
+            width=400,
+            height=40,
+            font=ctk.CTkFont(size=14),
+            border_width=2
+        )
+        self.password_entry.pack(side="left", padx=(0, 10))
+        
+        copy_password_btn = ctk.CTkButton(
+            password_container,
+            text="复制",
+            width=80,
+            height=40,
+            command=lambda: self.copy_to_clipboard(self.password_entry.get())
+        )
+        copy_password_btn.pack(side="left")
+        
         # 用户名
         username_label = ctk.CTkLabel(center_frame, text="用户名", font=ctk.CTkFont(size=14, weight="bold"))
         username_label.pack(pady=(0, 5))
         
         username_container = ctk.CTkFrame(center_frame, fg_color="transparent")
-        username_container.pack(pady=(0, 40))
+        username_container.pack(pady=(0, 25))
         
         self.username_entry = ctk.CTkEntry(
             username_container,
@@ -554,11 +593,11 @@ class AccountManagerApp(ctk.CTk):
         self.note_textbox = ctk.CTkTextbox(
             center_frame,
             width=400,
-            height=80,
+            height=60,
             font=ctk.CTkFont(size=13),
             border_width=2
         )
-        self.note_textbox.pack(pady=(0, 30))
+        self.note_textbox.pack(pady=(0, 20))
         
         # 按钮区域
         btn_frame = ctk.CTkFrame(center_frame, fg_color="transparent")
@@ -582,7 +621,7 @@ class AccountManagerApp(ctk.CTk):
             width=130,
             height=45,
             font=ctk.CTkFont(size=15),
-            command=self.generate_user_info,
+            command=self.generate_password_and_username,
             fg_color="gray40",
             hover_color="gray50"
         )
@@ -603,11 +642,11 @@ class AccountManagerApp(ctk.CTk):
         # 底部提示
         hint_label = ctk.CTkLabel(
             center_frame,
-            text="💡 提示：用户名仅包含字母，已自动生成",
+            text="💡 提示：密码和用户名已自动生成",
             font=ctk.CTkFont(size=12),
             text_color="gray60"
         )
-        hint_label.pack(pady=(30, 0))
+        hint_label.pack(pady=(20, 0))
         
         return page
     
@@ -832,29 +871,18 @@ class AccountManagerApp(ctk.CTk):
         # 初始加载账号列表
         self.refresh_accounts_list()
         
-    def generate_account_password(self):
-        """生成随机账号和密码"""
+    def generate_email(self):
+        """生成随机邮箱"""
         # 生成随机邮箱前缀（8-12位字母数字组合）
         email_prefix = ''.join(random.choices(string.ascii_lowercase + string.digits, k=random.randint(8, 12)))
         email = f"{email_prefix}@{self.email_config['domain']}"
-        
-        # 生成随机密码（12-16位，包含大小写字母、数字和特殊字符）
-        password_length = random.randint(12, 16)
-        password = ''.join(random.choices(
-            string.ascii_letters + string.digits + "!@#$%^&*", 
-            k=password_length
-        ))
         
         # 显示在输入框
         self.email_entry.delete(0, 'end')
         self.email_entry.insert(0, email)
         
-        self.password_entry.delete(0, 'end')
-        self.password_entry.insert(0, password)
-        
         # 保存到当前注册数据
         self.current_registration['email'] = email
-        self.current_registration['password'] = password
         
     def copy_to_clipboard(self, text):
         """复制到剪贴板"""
@@ -864,8 +892,8 @@ class AccountManagerApp(ctk.CTk):
         
     def next_to_verification(self):
         """进入验证码步骤"""
-        if not self.current_registration.get('email') or not self.current_registration.get('password'):
-            self.show_message("请先生成账号和密码！")
+        if not self.current_registration.get('email'):
+            self.show_message("请先生成邮箱！")
             return
         
         # 切换到第2页
@@ -925,23 +953,34 @@ class AccountManagerApp(ctk.CTk):
         self.current_registration['verification_code'] = code
         
     def next_to_userinfo(self):
-        """进入用户信息步骤"""
+        """进入密码和用户名步骤"""
         # 切换到第3页
         self.show_page(2)
-        # 自动生成用户名
-        self.after(100, self.generate_user_info)
+        # 自动生成密码和用户名
+        self.after(100, self.generate_password_and_username)
         
-    def generate_user_info(self):
-        """生成随机用户名"""
+    def generate_password_and_username(self):
+        """生成随机密码和用户名"""
+        # 生成随机密码（12-16位，包含大小写字母、数字和特殊字符）
+        password_length = random.randint(12, 16)
+        password = ''.join(random.choices(
+            string.ascii_letters + string.digits + "!@#$%^&*", 
+            k=password_length
+        ))
+        
         # 生成随机用户名（6-10位纯字母）
         username = ''.join(random.choices(string.ascii_lowercase, k=random.randint(6, 10)))
         username = 'user_' + username
         
         # 显示在输入框
+        self.password_entry.delete(0, 'end')
+        self.password_entry.insert(0, password)
+        
         self.username_entry.delete(0, 'end')
         self.username_entry.insert(0, username)
         
         # 保存到当前注册数据
+        self.current_registration['password'] = password
         self.current_registration['username'] = username
         
     def complete_registration(self):
@@ -1102,7 +1141,20 @@ class AccountManagerApp(ctk.CTk):
             font=ctk.CTkFont(size=12),
             text_color="gray60"
         )
-        time_label.pack(side="right")
+        time_label.pack(side="right", padx=(10, 0))
+        
+        # 删除按钮
+        delete_btn = ctk.CTkButton(
+            title_frame,
+            text="🗑️ 删除",
+            width=70,
+            height=28,
+            font=ctk.CTkFont(size=12),
+            command=lambda idx=index-1: self.confirm_delete_account(idx),
+            fg_color="#dc3545",
+            hover_color="#c82333"
+        )
+        delete_btn.pack(side="right")
         
         # 邮箱行
         self.create_field_row(
@@ -1251,6 +1303,73 @@ class AccountManagerApp(ctk.CTk):
             font=ctk.CTkFont(size=14)
         )
         button.pack(pady=10)
+    
+    def confirm_delete_account(self, index):
+        """确认删除账号对话框"""
+        accounts = self.account_manager.get_all_accounts()
+        if index < 0 or index >= len(accounts):
+            return
+        
+        account = accounts[index]
+        
+        dialog = ctk.CTkToplevel(self)
+        dialog.title("确认删除")
+        dialog.geometry("400x200")
+        dialog.transient(self)
+        dialog.grab_set()
+        dialog.resizable(False, False)
+        
+        # 居中显示
+        dialog.update_idletasks()
+        x = (dialog.winfo_screenwidth() // 2) - (400 // 2)
+        y = (dialog.winfo_screenheight() // 2) - (200 // 2)
+        dialog.geometry(f"400x200+{x}+{y}")
+        
+        if self.is_topmost:
+            dialog.attributes('-topmost', True)
+        
+        content_frame = ctk.CTkFrame(dialog, fg_color="transparent")
+        content_frame.pack(fill="both", expand=True, padx=20, pady=20)
+        
+        label = ctk.CTkLabel(
+            content_frame,
+            text=f"确定要删除这个账号吗？\n\n{account.get('email', 'N/A')}",
+            font=ctk.CTkFont(size=14),
+            wraplength=340
+        )
+        label.pack(pady=(15, 25))
+        
+        btn_frame = ctk.CTkFrame(content_frame, fg_color="transparent")
+        btn_frame.pack()
+        
+        cancel_btn = ctk.CTkButton(
+            btn_frame,
+            text="取消",
+            command=dialog.destroy,
+            width=100,
+            height=38,
+            fg_color="gray40",
+            hover_color="gray50"
+        )
+        cancel_btn.pack(side="left", padx=10)
+        
+        confirm_btn = ctk.CTkButton(
+            btn_frame,
+            text="确认删除",
+            command=lambda: self.delete_account(index, dialog),
+            width=100,
+            height=38,
+            fg_color="#dc3545",
+            hover_color="#c82333"
+        )
+        confirm_btn.pack(side="left", padx=10)
+    
+    def delete_account(self, index, dialog):
+        """执行删除账号"""
+        if self.account_manager.delete_account(index):
+            dialog.destroy()
+            self.refresh_accounts_list()
+            self.show_message("✅ 账号已删除")
 
 if __name__ == "__main__":
     app = AccountManagerApp()
